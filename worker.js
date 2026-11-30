@@ -51,6 +51,45 @@ async function getBox(env, email) {
   return await env.TEMP_MAIL.get(`inbox:${email.toLowerCase()}`, "json");
 }
 
+// Parse email mentah (MIME) jadi isi bersih.
+// Masalah yang ditemukan 1 Des 2026: email dari Gmail disimpan
+// mentah apa adanya, jadi isinya penuh header Received:/ARC/DKIM
+// dan boundary multipart, bukan cuma "test email".
+// Fungsi ini: ambil body setelah header, lalu kalau multipart,
+// ambil bagian text/plain dan text/html-nya saja.
+function parseRawEmail(raw) {
+  if (!raw) return { text: "", html: "" };
+  // Normalisasi line ending
+  const norm = raw.replace(/\r\n/g, "\n");
+  // Pisah header dan body di baris kosong pertama
+  const sep = norm.indexOf("\n\n");
+  let body = sep >= 0 ? norm.slice(sep + 2) : norm;
+  const head = sep >= 0 ? norm.slice(0, sep) : "";
+  const boundaryMatch = head.match(/boundary="?([^"\s;]+)"?/i);
+  let text = "", html = "";
+  if (boundaryMatch) {
+    const b = boundaryMatch[1];
+    const parts = body.split(`--${b}`);
+    for (const part of parts) {
+      const pSep = part.indexOf("\n\n");
+      if (pSep < 0) continue;
+      const pHead = part.slice(0, pSep).toLowerCase();
+      const pBody = part.slice(pSep + 2).replace(/\n--$/, "").trim();
+      if (pHead.includes("text/html") && !html) html = pBody;
+      else if (pHead.includes("text/plain") && !text) text = pBody;
+    }
+    if (!text && html) text = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    if (!html && text) html = "";
+  } else {
+    text = body.trim();
+  }
+  // Bersihkan quoted-printable sederhana (=XX dan = di ujung baris)
+  const clean = (s) => s.replace(/=\n/g, "").replace(/=([0-9A-Fa-f]{2})/g, (_, h) => {
+    try { return decodeURIComponent("%" + h); } catch (_) { return ""; }
+  });
+  return { text: clean(text).trim(), html: clean(html).trim() };
+}
+
 export default {
   // --- Email masuk dari Cloudflare Email Routing ---
   async email(message, env, ctx) {
@@ -64,6 +103,7 @@ export default {
     const date = new Date().toISOString();
     let raw = "";
     try { raw = await new Response(message.raw).text(); } catch (_) {}
+    const parsed = parseRawEmail(raw);
 
     const key = `inbox:${to}`;
     let box = await getBox(env, to);
@@ -72,7 +112,7 @@ export default {
 
     box.messages.push({
       id: `${Date.now()}-${box.messages.length}`,
-      from, subject, date, text: raw, html: "",
+      from, subject, date, text: parsed.text || "(isi kosong)", html: parsed.html || "",
     });
     if (box.messages.length > 50) box.messages = box.messages.slice(-50);
     box.expires_at = new Date(Date.now() + TTL_SECONDS * 1000).toISOString();
