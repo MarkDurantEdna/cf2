@@ -1,0 +1,10 @@
+name = "temp-mail-worker"
+main = "worker.js"
+compatibility_date = "2026-11-30"
+
+[[kv_namespaces]]
+binding = "TEMP_MAIL"
+id = "TEMP_MAIL"
+
+[vars]
+ALLOWED_DOMAINS = "breaksystem.web.id,mainhost.web.id,bantaran.web.id,notforsale.web.id"
