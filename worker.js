@@ -1,8 +1,9 @@
 const TTL_SECONDS = 86400;
 const MAX_MESSAGES = 50;
 const MAX_RAW_EMAIL_BYTES = 256 * 1024;
-const MAX_TEXT_CHARS = 16384;
-const MAX_HTML_CHARS = 32768;
+const MAX_TEXT_CHARS = 24576;
+const MAX_HTML_CHARS = 65536;
+const REV_TS_BASE = 9999999999999;
 const USERNAME_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -14,6 +15,8 @@ const JSON_HEADERS = { "Content-Type": "application/json; charset=utf-8", ...COR
 const PREFIX_RE = /^[a-z0-9][a-z0-9._-]{2,29}$/;
 const BOUNDARY_RE = /boundary=(?:"([^"]+)"|([^;\s]+))/i;
 const CHARSET_RE = /charset=(?:"([^"]+)"|([^;\s]+))/i;
+const EMAIL_ADDR_RE = /<([^>\s]+@[^>\s]+)>/;
+const HEADER_LINE_RE = /^[A-Za-z0-9][A-Za-z0-9-]*:/;
 const HEX = new Uint8Array(128);
 for (let i = 0; i < 10; i++) HEX[48 + i] = i + 1;
 for (let i = 0; i < 6; i++) { HEX[65 + i] = 11 + i; HEX[97 + i] = 11 + i; }
@@ -41,15 +44,17 @@ function randomUser(n = 10) {
   return s;
 }
 function validPrefix(p) { return typeof p === "string" && PREFIX_RE.test(p); }
-function buildBox(email, now = Date.now()) {
-  return { email: email.toLowerCase(), created_at: new Date(now).toISOString(), expires_at: new Date(now + TTL_SECONDS * 1000).toISOString(), updated_at: now, messages: [] };
+function extractAddr(raw) {
+  const s = String(raw || "").trim(), m = s.match(EMAIL_ADDR_RE);
+  return (m ? m[1] : s).toLowerCase().trim();
 }
-function saveBox(env, box) { return env.TEMP_MAIL.put(`inbox:${box.email}`, JSON.stringify(box), { expirationTtl: TTL_SECONDS }); }
+function buildBox(email, now = Date.now()) {
+  return { email: email.toLowerCase(), created_at: new Date(now).toISOString(), expires_at: new Date(now + TTL_SECONDS * 1000).toISOString() };
+}
+function saveBox(env, box) { return env.TEMP_MAIL.put(`box:${box.email}`, JSON.stringify(box), { expirationTtl: TTL_SECONDS }); }
 async function createBox(env, email) { const box = buildBox(email); await saveBox(env, box); return box; }
-function getBox(env, email) { return env.TEMP_MAIL.get(`inbox:${email.toLowerCase()}`, "json"); }
-function etagOf(box) { const n = box.messages ? box.messages.length : 0; return `"${box.updated_at || 0}-${n}-${n ? box.messages[n - 1].id : ""}"`; }
 function decoderFor(charset) {
-  const cs = (charset || "utf-8").toLowerCase(); let d = decoderCache.get(cs);
+  const cs = (charset || "utf-8").replace(/^["']|["']$/g, "").toLowerCase(); let d = decoderCache.get(cs);
   if (!d) { try { d = new TextDecoder(cs); } catch (_) { d = utf8; } decoderCache.set(cs, d); }
   return d;
 }
@@ -83,15 +88,18 @@ function decodeBody(body, encoding, charset) {
   return decodeBytes(stringToBytes(body), charset);
 }
 function decodeRfc2047(v) {
-  if (!v || v.indexOf("=?") < 0) return v || "";
-  return v.replace(/=\?([^?]+)\?([BQbq])\?([^?]*)\?=/g, (_, cs, enc, t) => {
+  if (!v) return "";
+  if (v.indexOf("=?") < 0) return String(v).trim();
+  return String(v).replace(/\?=\s+=\?/g, "?==?").replace(/=\?([^?]+)\?([BQbq])\?([^?]*)\?=/g, (_, cs, enc, t) => {
     try { return enc === "B" || enc === "b" ? decodeB64(t, cs) : decodeQP(t.replace(/_/g, " "), cs); } catch (_) { return t; }
-  });
+  }).trim();
 }
 function parseHeaders(raw) {
   const h = {}, lines = raw.replace(/\r?\n[ \t]+/g, " ").split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]; if (!/^[A-Za-z0-9-]+:/.test(line)) break;
+    const line = lines[i];
+    if (!line) continue;
+    if (!HEADER_LINE_RE.test(line)) break;
     const p = line.indexOf(":"), k = line.slice(0, p).toLowerCase();
     if (!h[k]) h[k] = line.slice(p + 1).trim();
   }
@@ -111,27 +119,39 @@ function htmlToText(html) {
     .replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").replace(/[ \t]{2,}/g, " ").trim();
 }
 function isHeaderBlock(head) {
-  if (!head || head.includes("<")) return false;
+  if (!head) return false;
+  const trimmed = head.trimStart();
+  if (!trimmed || trimmed[0] === "<" || trimmed.startsWith("--")) return false;
   const lines = head.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) if (!/^[!-9;-~]+:/.test(lines[i]) && !/^[ \t]/.test(lines[i])) return false;
-  return true;
+  let hasField = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    if (HEADER_LINE_RE.test(line)) { hasField = true; continue; }
+    if (hasField && (line[0] === " " || line[0] === "\t")) continue;
+    return false;
+  }
+  return hasField;
 }
 function splitHeadBody(s) {
-  const cuts = [s.indexOf("\r\n\r\n"), s.indexOf("\n\n")].filter((n) => n >= 0).sort((a, b) => a - b);
-  for (let n = 0; n < cuts.length; n++) {
-    const i = cuts[n], head = s.slice(0, i);
-    if (isHeaderBlock(head)) return [head, s.slice(i + (s.charCodeAt(i) === 13 ? 4 : 2))];
+  const crlf = s.indexOf("\r\n\r\n"), lf = s.indexOf("\n\n");
+  let idx = -1, sepLen = 0;
+  if (crlf >= 0 && (lf < 0 || crlf <= lf)) { idx = crlf; sepLen = 4; }
+  else if (lf >= 0) { idx = lf; sepLen = 2; }
+  if (idx >= 0) {
+    const head = s.slice(0, idx);
+    if (isHeaderBlock(head)) return [head, s.slice(idx + sepLen)];
   }
   return ["", s];
 }
 function extract(part, state, depth = 0) {
-  if (depth > 4 || (state.text && state.html)) return;
+  if (depth > 6 || (state.text && state.html)) return;
   const [head, body] = splitHeadBody(part), h = head ? parseHeaders(head) : {};
   const typeRaw = h["content-type"] || "text/plain", type = typeRaw.toLowerCase();
   if ((h["content-disposition"] || "").toLowerCase().startsWith("attachment")) return;
   const bm = typeRaw.match(BOUNDARY_RE);
   if (type.includes("multipart/") && bm) {
-    const needle = "--" + (bm[1] || bm[2]), src = "\n" + body; let from = 0;
+    const needle = "\n--" + (bm[1] || bm[2]), src = "\n" + body; let from = 0;
     while (from < src.length && !(state.text && state.html)) {
       const at = src.indexOf(needle, from); if (at < 0) break;
       let start = at + needle.length;
@@ -139,16 +159,18 @@ function extract(part, state, depth = 0) {
       while (src[start] === " " || src[start] === "\t") start++;
       if (src.startsWith("\r\n", start)) start += 2; else if (src[start] === "\n") start++;
       const next = src.indexOf(needle, start);
-      extract(src.slice(start, next < 0 ? src.length : next), state, depth + 1);
+      const slice = src.slice(start, next < 0 ? src.length : next);
+      if (slice) extract(slice, state, depth + 1);
       from = next < 0 ? src.length : next;
     }
     return;
   }
   const cm = typeRaw.match(CHARSET_RE), cs = cm ? cm[1] || cm[2] : "utf-8";
   const decoded = decodeBody(body, h["content-transfer-encoding"], cs).trim();
-  const htmlType = type.includes("text/html") || /^\s*(?:<!doctype\s+html|<html\b|<body\b|<div\b|<p\b|<table\b|<span\b|<style\b|<script\b)/i.test(decoded);
-  if (!state.html && htmlType) state.html = decoded;
-  else if (!state.text && (type.includes("text/plain") || !type.includes("/"))) state.text = decoded;
+  if (!decoded) return;
+  const isHtml = type.includes("text/html") || (!type.includes("text/plain") && /^\s*(?:<!doctype\s+html|<html\b|<body\b|<table\b|<div\b)/i.test(decoded));
+  if (!state.html && isHtml) state.html = decoded;
+  else if (!state.text && (type.includes("text/plain") || !type.includes("/") || !isHtml)) state.text = decoded;
 }
 function parseRawEmail(raw) {
   if (!raw) return { text: "", html: "" };
