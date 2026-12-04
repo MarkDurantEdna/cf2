@@ -7,4 +7,4 @@ binding = "TEMP_MAIL"
 id = "0e1aa753bff14afda32926b1644b3632"
 
 [vars]
-ALLOWED_DOMAINS = "breaksystem.web.id,mainhost.web.id,bantaran.web.id,notforsale.web.id"
+ALLOWED_DOMAINS = "centerdatacloud.tech"
